@@ -1,0 +1,20 @@
+[Unit]
+Description=AG Deploy Browser VPS Terminal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agbot
+WorkingDirectory=/opt/ag-deploy-bot
+EnvironmentFile=/opt/ag-deploy-bot/.env
+ExecStart=/opt/ag-deploy-bot/.venv/bin/uvicorn webapp:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/ag-deploy-bot/data
+
+[Install]
+WantedBy=multi-user.target

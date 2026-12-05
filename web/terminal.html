@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AG Deploy Terminal</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080d16;color:#e7edf7;font:14px system-ui}
+header{height:64px;border-bottom:1px solid #202c40;display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:#0d1523}
+.brand{font-weight:800;font-size:17px;letter-spacing:.3px}.brand span{color:#7c9cff}
+.user{color:#9eacc2}main{max-width:1200px;margin:24px auto;padding:0 18px}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+select,button{background:#121e30;color:#e7edf7;border:1px solid #2b3b55;border-radius:8px;padding:10px 12px;font:inherit}
+button{cursor:pointer}button.primary{background:#536dfe;border-color:#536dfe;font-weight:700}
+button.danger{border-color:#70404a;color:#ffb7c0}
+#status{color:#a9b7cc;margin-left:auto}
+#terminal{height:min(72vh,760px);min-height:380px;background:#05080e;border:1px solid #26344b;border-radius:12px;padding:12px;overflow:hidden}
+.note{color:#8190a8;font-size:12px;line-height:1.6;margin-top:12px}
+footer{max-width:1200px;margin:0 auto;padding:0 18px 28px;color:#687992}
+@media(max-width:600px){header{padding:0 12px}.user{display:none}main{padding:0 10px}#terminal{height:68vh;min-height:340px}.toolbar select{flex:1}}
+</style></head>
+<body>
+<header><div class="brand">AG <span>DEPLOY</span> / TERMINAL</div><div class="user">Signed in as __USERNAME__</div></header>
+<main>
+<div class="toolbar">
+<select id="server"><option value="">Loading your VPS instances…</option></select>
+<button class="primary" id="connect">Connect</button>
+<button id="disconnect" class="danger">Disconnect</button>
+<span id="status">Disconnected</span>
+</div>
+<div id="terminal"></div>
+<div class="note">This is a browser SSH terminal for your own VPS. Commands run with the VPS account's permissions (currently root). Never paste passwords, API tokens, or private keys into public chats. Disconnect when finished.</div>
+</main>
+<footer>AG Deploy Bot · Browser terminal only · Access is checked against your Discord account and VPS ownership.</footer>
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js"></script>
+<script>
+const term = new Terminal({cursorBlink:true,convertEol:true,fontFamily:'ui-monospace, SFMono-Regular, Consolas, monospace',fontSize:13,theme:{background:'#05080e',foreground:'#dce7f7',cursor:'#8aa4ff'}});
+const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open(document.getElementById('terminal')); fit.fit();
+let socket = null;
+const status = document.getElementById('status');
+const selector = document.getElementById('server');
+async function loadServers(){
+  const response = await fetch('/api/servers');
+  if(response.status===401){location.href='/';return;}
+  const servers = await response.json(); selector.innerHTML='';
+  if(!servers.length){selector.innerHTML='<option value="">No active VPS found</option>';return;}
+  for(const s of servers){const o=document.createElement('option');o.value=s.id;o.textContent=`${s.name} · ${s.ip} · ${s.tier}`;selector.appendChild(o);}
+}
+function disconnect(){
+  if(socket){socket.close();socket=null;}
+  status.textContent='Disconnected';
+}
+document.getElementById('connect').onclick=()=>{
+  disconnect(); const id=selector.value;
+  if(!id){status.textContent='Select a VPS first';return;}
+  const scheme=location.protocol==='https:'?'wss':'ws';
+  socket=new WebSocket(`${scheme}://${location.host}/ws/${id}`); socket.binaryType='arraybuffer';
+  status.textContent='Connecting…'; term.clear();
+  socket.onopen=()=>{status.textContent='Connected';fit.fit();socket.send(JSON.stringify({type:'resize',cols:term.cols,rows:term.rows}));term.focus();};
+  socket.onmessage=(event)=>{
+    if(typeof event.data==='string'){term.write(event.data);}
+    else{term.write(new Uint8Array(event.data));}
+  };
+  socket.onclose=()=>{status.textContent='Disconnected';socket=null;};
+  socket.onerror=()=>{status.textContent='Connection error';};
+};
+document.getElementById('disconnect').onclick=disconnect;
+term.onData(data=>{if(socket&&socket.readyState===WebSocket.OPEN){
+  const bytes=new TextEncoder().encode(data);
+  socket.send(JSON.stringify({type:'input',data:Array.from(bytes).map(b=>b.toString(16).padStart(2,'0')).join('')}));
+}});
+window.addEventListener('resize',()=>{fit.fit();if(socket&&socket.readyState===WebSocket.OPEN)socket.send(JSON.stringify({type:'resize',cols:term.cols,rows:term.rows}));});
+loadServers().catch(()=>{status.textContent='Could not load VPS list';});
+</script></body></html>
