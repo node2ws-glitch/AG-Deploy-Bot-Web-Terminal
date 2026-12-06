@@ -3,6 +3,9 @@
 """AG Deploy browser SSH terminal."""
 
 import os
+import json
+import hmac
+import secrets
 import sqlite3
 import logging
 import asyncio
@@ -44,6 +47,12 @@ DATABASE_PATH = Path(
     setting("DATABASE_PATH", str(APP_DIR / "ag_deploy.sqlite3"))
 )
 
+TERMINAL_FILE = Path(
+    setting("TERMINAL_FILE", str(APP_DIR / "web" / "terminal.html"))
+)
+
+HOSTING_URL = setting("HOSTING_URL", "/hosting")
+
 SSH_USERNAME = setting("SSH_USERNAME", "agterminal")
 SSH_PRIVATE_KEY = setting(
     "SSH_PRIVATE_KEY",
@@ -64,6 +73,7 @@ COOKIE_SECURE = setting(
 
 logging.basicConfig(
     level=setting("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("ag-deploy-web")
 
@@ -94,6 +104,7 @@ app.add_middleware(
     same_site="lax",
     https_only=COOKIE_SECURE,
     session_cookie="agdeploy_session",
+    max_age=60 * 60 * 12,
 )
 
 
@@ -114,6 +125,28 @@ def require_oauth():
             503,
             "Discord OAuth is not configured.",
         )
+
+
+def safe_next_path(value):
+    """Only allow local absolute paths, never external redirects."""
+    if (
+        not value
+        or not value.startswith("/")
+        or value.startswith("//")
+        or "\\" in value
+        or "\r" in value
+        or "\n" in value
+    ):
+        return "/terminal"
+
+    return value
+
+
+def login_redirect(next_path="/terminal"):
+    return RedirectResponse(
+        "/login?" + urlencode({"next": safe_next_path(next_path)}),
+        status_code=302,
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -161,7 +194,7 @@ async def home(request: Request):
       <main class="card">
         <h1>AG Deploy</h1>
         <p>Sign in with Discord to access your VPS terminal.</p>
-        <a href="/login">Continue with Discord</a>
+        <a href="/login?next=%2Fterminal">Continue with Discord</a>
       </main>
     </body>
     </html>
@@ -169,14 +202,19 @@ async def home(request: Request):
 
 
 @app.get("/login")
-async def login():
+async def login(request: Request, next: str = "/terminal"):
     require_oauth()
+
+    state = secrets.token_urlsafe(32)
+    request.session["oauth_state"] = state
+    request.session["login_next"] = safe_next_path(next)
 
     params = {
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
         "response_type": "code",
         "scope": "identify",
+        "state": state,
     }
 
     url = (
@@ -191,57 +229,96 @@ async def login():
 async def auth_callback(
     request: Request,
     code: str = None,
+    state: str = None,
     error: str = None,
 ):
     require_oauth()
 
+    expected_state = request.session.get("oauth_state")
+    next_path = safe_next_path(
+        request.session.get("login_next", "/terminal")
+    )
+
+    request.session.pop("oauth_state", None)
+    request.session.pop("login_next", None)
+
     if error or not code:
         return RedirectResponse("/", status_code=302)
 
-    async with httpx.AsyncClient(timeout=20) as client:
-        token_response = await client.post(
-            "https://discord.com/api/oauth2/token",
-            data={
-                "client_id": CLIENT_ID,
-                "client_secret": CLIENT_SECRET,
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": REDIRECT_URI,
-            },
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded"
-            },
+    if (
+        not expected_state
+        or not state
+        or not hmac.compare_digest(expected_state, state)
+    ):
+        raise HTTPException(
+            400,
+            "Invalid OAuth state. Please sign in again.",
         )
 
-        if token_response.status_code != 200:
-            log.error(
-                "Discord token exchange failed: %s",
-                token_response.text[:300],
-            )
-            raise HTTPException(
-                502,
-                "Discord sign-in failed.",
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            token_response = await client.post(
+                "https://discord.com/api/oauth2/token",
+                data={
+                    "client_id": CLIENT_ID,
+                    "client_secret": CLIENT_SECRET,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": REDIRECT_URI,
+                },
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded"
+                },
             )
 
-        token = token_response.json()["access_token"]
+            if token_response.status_code != 200:
+                log.error(
+                    "Discord token exchange failed with HTTP %s",
+                    token_response.status_code,
+                )
+                raise HTTPException(
+                    502,
+                    "Discord sign-in failed.",
+                )
 
-        user_response = await client.get(
-            "https://discord.com/api/users/@me",
-            headers={
-                "Authorization": f"Bearer {token}"
-            },
+            token_data = token_response.json()
+            access_token = token_data.get("access_token")
+
+            if not access_token:
+                raise HTTPException(
+                    502,
+                    "Discord did not return an access token.",
+                )
+
+            user_response = await client.get(
+                "https://discord.com/api/users/@me",
+                headers={
+                    "Authorization": f"Bearer {access_token}"
+                },
+            )
+
+            if user_response.status_code != 200:
+                raise HTTPException(
+                    502,
+                    "Could not retrieve Discord account.",
+                )
+
+            user = user_response.json()
+
+    except httpx.HTTPError:
+        log.exception("Discord OAuth request failed")
+        raise HTTPException(
+            502,
+            "Could not contact Discord. Please try again.",
         )
 
-        if user_response.status_code != 200:
-            raise HTTPException(
-                502,
-                "Could not retrieve Discord account.",
-            )
-
-        user = user_response.json()
+    if not user.get("id"):
+        raise HTTPException(
+            502,
+            "Discord returned an invalid account response.",
+        )
 
     request.session.clear()
-
     request.session["user"] = {
         "id": str(user["id"]),
         "username": (
@@ -250,13 +327,23 @@ async def auth_callback(
         ),
     }
 
-    return RedirectResponse("/terminal", status_code=302)
+    return RedirectResponse(next_path, status_code=302)
 
 
 @app.get("/logout")
 async def logout(request: Request):
     request.session.clear()
     return RedirectResponse("/", status_code=302)
+
+
+@app.get("/api/config")
+async def api_config(request: Request):
+    if not get_user(request):
+        raise HTTPException(401, "Sign in required.")
+
+    return {
+        "hosting_url": HOSTING_URL,
+    }
 
 
 @app.get("/api/servers")
@@ -289,237 +376,22 @@ async def api_servers(request: Request):
     ]
 
 
-TERMINAL_HTML = r"""
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AG Deploy Terminal</title>
-<link rel="stylesheet"
- href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
-<style>
-* { box-sizing:border-box }
-body {
-  margin:0;
-  background:#080d17;
-  color:#e9efff;
-  font:14px system-ui;
-}
-.wrap {
-  max-width:1200px;
-  margin:30px auto;
-  padding:0 18px;
-}
-.top {
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  gap:12px;
-}
-.panel {
-  margin-top:20px;
-  background:#101a2b;
-  border:1px solid #26344e;
-  border-radius:16px;
-  padding:16px;
-}
-.controls {
-  display:flex;
-  gap:10px;
-  flex-wrap:wrap;
-  align-items:center;
-}
-select,button {
-  background:#17243a;
-  color:#eef;
-  border:1px solid #344968;
-  padding:10px 13px;
-  border-radius:9px;
-}
-button { cursor:pointer }
-button.primary {
-  background:#5865f2;
-  border:0;
-}
-#terminal {
-  height:65vh;
-  min-height:360px;
-  background:#05080e;
-  padding:10px;
-  border-radius:10px;
-  margin-top:14px;
-}
-.muted { color:#9aabc8 }
-#status {
-  margin-left:auto;
-  color:#82e6b0;
-}
-a { color:#aab8ff }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="top">
-    <div>
-      <h1>AG Deploy Terminal</h1>
-      <div class="muted">Your registered VPS sessions</div>
-    </div>
-    <a href="/logout">Sign out</a>
-  </div>
-
-  <div class="panel">
-    <div class="controls">
-      <label for="servers">VPS</label>
-      <select id="servers"></select>
-      <button id="connect" class="primary">Connect</button>
-      <button id="disconnect">Disconnect</button>
-      <span id="status">Loading</span>
-    </div>
-    <div id="terminal"></div>
-  </div>
-</div>
-
-<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
-<script>
-const term = new Terminal({
-  cursorBlink: true,
-  fontSize: 14,
-  theme: {
-    background: "#05080e",
-    foreground: "#e9efff"
-  }
-});
-
-term.open(document.getElementById("terminal"));
-
-const select = document.getElementById("servers");
-const status = document.getElementById("status");
-
-let socket = null;
-let items = [];
-
-function setStatus(value) {
-  status.textContent = value;
-}
-
-function disconnect() {
-  if (socket) {
-    socket.close();
-    socket = null;
-  }
-  setStatus("Disconnected");
-}
-
-function connect() {
-  const id = select.value;
-
-  if (!id) {
-    setStatus("Select a VPS");
-    return;
-  }
-
-  disconnect();
-
-  const scheme =
-    location.protocol === "https:" ? "wss" : "ws";
-
-  socket = new WebSocket(
-    `${scheme}://${location.host}/ws/${id}`
-  );
-
-  socket.onopen = () => setStatus("Connected");
-
-  socket.onmessage = event => {
-    try {
-      const message = JSON.parse(event.data);
-
-      if (message.type === "output") {
-        term.write(message.data);
-      }
-
-      if (message.type === "error") {
-        term.write(
-          "\r\n\x1b[31m" +
-          message.data +
-          "\x1b[0m\r\n"
-        );
-        setStatus("Error");
-      }
-    } catch {
-      term.write(event.data);
-    }
-  };
-
-  socket.onclose = () => setStatus("Disconnected");
-  socket.onerror = () => setStatus("Connection error");
-}
-
-async function loadServers() {
-  const response = await fetch("/api/servers");
-
-  if (response.status === 401) {
-    location.href = "/login";
-    return;
-  }
-
-  if (!response.ok) {
-    setStatus("Could not load VPS list");
-    return;
-  }
-
-  items = await response.json();
-  select.innerHTML = "";
-
-  if (!items.length) {
-    select.add(new Option("No active VPS", ""));
-    setStatus("No VPS registered");
-    return;
-  }
-
-  items.forEach(server => {
-    select.add(
-      new Option(
-        `${server.name} · ${server.tier}`,
-        server.id
-      )
-    );
-  });
-
-  setStatus("Ready");
-
-  // Automatically connect to the first active VPS.
-  if (!new URLSearchParams(location.search).has("manual")) {
-    select.value = String(items[0].id);
-    setTimeout(connect, 350);
-  }
-}
-
-document.getElementById("connect").onclick = connect;
-document.getElementById("disconnect").onclick = disconnect;
-
-term.onData(data => {
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify({
-      type: "input",
-      data: data
-    }));
-  }
-});
-
-loadServers().catch(() => setStatus("Load failed"));
-</script>
-</body>
-</html>
-"""
-
-
 @app.get("/terminal", response_class=HTMLResponse)
 async def terminal_page(request: Request):
     if not get_user(request):
-        return RedirectResponse("/login", status_code=302)
+        return login_redirect("/terminal")
 
-    return HTMLResponse(TERMINAL_HTML)
+    if not TERMINAL_FILE.is_file():
+        log.error("Terminal HTML file not found: %s", TERMINAL_FILE)
+        raise HTTPException(
+            500,
+            "Terminal page file is missing. Check TERMINAL_FILE.",
+        )
+
+    return HTMLResponse(
+        TERMINAL_FILE.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.websocket("/ws/{server_id}")
@@ -539,6 +411,7 @@ async def terminal_ws(
         await websocket.close(code=4401)
         return
 
+    # Every WebSocket session rechecks ownership in the database.
     with database() as con:
         row = con.execute(
             """
@@ -560,80 +433,129 @@ async def terminal_ws(
     if not Path(SSH_PRIVATE_KEY).is_file():
         await websocket.send_json({
             "type": "error",
-            "data": "SSH private key file is missing.",
+            "data": "SSH private key file is missing on the server.",
+        })
+        await websocket.close(code=1011)
+        return
+
+    if not Path(SSH_KNOWN_HOSTS).is_file():
+        await websocket.send_json({
+            "type": "error",
+            "data": "SSH known_hosts file is missing. Host verification is required.",
         })
         await websocket.close(code=1011)
         return
 
     ssh = None
     process = None
-    output_task = None
+    output_tasks = []
+    send_lock = asyncio.Lock()
+
+    async def send_message(message_type, data):
+        async with send_lock:
+            await websocket.send_json({
+                "type": message_type,
+                "data": data,
+            })
+
+    async def forward_stream(stream):
+        while True:
+            data = await stream.read(4096)
+            if not data:
+                break
+            await send_message("output", data)
 
     try:
-        known_hosts = (
-            SSH_KNOWN_HOSTS
-            if Path(SSH_KNOWN_HOSTS).is_file()
-            else None
-        )
-
         ssh = await asyncssh.connect(
             row["host"],
             port=row["port"],
             username=SSH_USERNAME,
             client_keys=[SSH_PRIVATE_KEY],
-            known_hosts=known_hosts,
+            known_hosts=SSH_KNOWN_HOSTS,
             login_timeout=15,
         )
 
         process = await ssh.create_process(
-            term_type="xterm-256color"
+            term_type="xterm-256color",
+            term_size=(100, 30),
         )
 
-        await websocket.send_json({
-            "type": "output",
-            "data": f"Connected to {row['name']} as {SSH_USERNAME}\r\n",
-        })
+        await send_message(
+            "output",
+            f"Connected to {row['name']} as {SSH_USERNAME}\r\n",
+        )
 
-        async def send_output():
-            while True:
-                data = await process.stdout.read(4096)
-
-                if not data:
-                    break
-
-                await websocket.send_json({
-                    "type": "output",
-                    "data": data,
-                })
-
-        output_task = asyncio.create_task(send_output())
+        output_tasks = [
+            asyncio.create_task(forward_stream(process.stdout)),
+            asyncio.create_task(forward_stream(process.stderr)),
+        ]
 
         while True:
             message = await websocket.receive_json()
 
-            if message.get("type") == "input":
-                process.stdin.write(
-                    str(message.get("data", ""))
-                )
+            if not isinstance(message, dict):
+                continue
+
+            message_type = message.get("type")
+
+            if message_type == "input":
+                data = message.get("data", "")
+
+                if not isinstance(data, str):
+                    continue
+
+                if len(data) > 8192:
+                    continue
+
+                process.stdin.write(data)
                 await process.stdin.drain()
+
+            elif message_type == "resize":
+                try:
+                    cols = max(20, min(300, int(message.get("cols", 100))))
+                    rows = max(5, min(120, int(message.get("rows", 30))))
+                    process.change_terminal_size(cols, rows)
+                except (TypeError, ValueError):
+                    pass
 
     except WebSocketDisconnect:
         pass
 
-    except Exception as exc:
-        log.exception("Terminal session failed")
-
+    except asyncssh.Error as exc:
+        log.warning(
+            "SSH connection error for server %s: %s",
+            server_id,
+            str(exc)[:250],
+        )
         try:
-            await websocket.send_json({
-                "type": "error",
-                "data": f"SSH connection failed: {str(exc)[:250]}",
-            })
+            await send_message(
+                "error",
+                "SSH connection failed. Check the VPS SSH service, credentials, and host key.",
+            )
+            await websocket.close(code=1011)
+        except Exception:
+            pass
+
+    except Exception:
+        log.exception("Terminal session failed for server %s", server_id)
+        try:
+            await send_message(
+                "error",
+                "Terminal session failed. Check the web server logs.",
+            )
+            await websocket.close(code=1011)
         except Exception:
             pass
 
     finally:
-        if output_task:
-            output_task.cancel()
+        for task in output_tasks:
+            task.cancel()
+
+        if output_tasks:
+            await asyncio.gather(
+                *output_tasks,
+                return_exceptions=True,
+            )
 
         if process:
             process.close()
