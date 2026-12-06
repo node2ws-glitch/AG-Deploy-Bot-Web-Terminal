@@ -1,0 +1,13 @@
+AG-Deploy-Bot-Web-Terminal/
+│
+├── bot.py
+├── webapp.py
+├── .env
+├── ag_deploy.sqlite3
+│
+├── web/
+│   └── terminal.html
+│
+└── keys/
+    ├── ag-deploy-terminal
+    └── known_hosts
