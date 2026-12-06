@@ -1,96 +1,127 @@
-import os
-import re
-import ipaddress
-import logging
-import sqlite3
-from contextlib import contextmanager
-from pathlib import Path
-from urllib.parse import urlparse
-
-import discord
-from discord import app_commands
-from discord.ext import commands
-from dotenv import load_dotenv
-
-load_dotenv()
-
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-log = logging.getLogger("ag-deploy")
-
-TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "0") or 0)
-ADMIN_IDS = {
-    int(value.strip())
-    for value in os.getenv("ADMIN_USER_IDS", "").split(",")
-    if value.strip().isdigit()
-}
-DB_PATH = os.getenv("DATABASE_PATH", "data/ag-deploy.sqlite3")
-FREE_LIMIT = max(0, int(os.getenv("FREE_MAX_ACTIVE", "1")))
-PAID_COST = max(0, int(os.getenv("PAID_DEPLOY_COST", "100")))
-WEB_BASE_URL = os.getenv("WEB_BASE_URL", "").strip().rstrip("/")
-
-if not TOKEN:
-    raise SystemExit("Configure DISCORD_TOKEN in .env first.")
-
-if not WEB_BASE_URL:
-    raise SystemExit("Configure WEB_BASE_URL in .env, e.g. https://terminal.example.com")
-
-parsed_web_url = urlparse(WEB_BASE_URL)
-if parsed_web_url.scheme not in ("https", "http") or not parsed_web_url.netloc:
-    raise SystemExit("WEB_BASE_URL must be a full http(s) URL.")
-
-Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+            value=f"Plan: **{row['tier']}** · Status: **{row['status']}**\nHost: `{row['ip']}`",
+            inline=False,
+        )
+    await interaction.response.send_message(embed=embed, ephemeral=True, view=terminal_view())
 
 
-@contextmanager
-def get_db():
-    con = sqlite3.connect(DB_PATH, timeout=20)
-    con.row_factory = sqlite3.Row
-    try:
-        yield con
-        con.commit()
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
-
-
-def init_db():
+@bot.tree.command(name="terminal", description="Get your browser terminal link")
+async def terminal(interaction: discord.Interaction):
     with get_db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY,
-            credits INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS servers(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            tier TEXT NOT NULL,
-            ip TEXT NOT NULL,
-            server_type TEXT NOT NULL DEFAULT 'manually-managed',
-            image TEXT NOT NULL DEFAULT 'manually-installed',
-            status TEXT NOT NULL DEFAULT 'active'
-        );
-        CREATE TABLE IF NOT EXISTS audit(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            actor INTEGER,
-            action TEXT,
-            details TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        """)
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(servers)")}
-        # Migrate the previous provider-ID schema to local integer IDs.
-        if "provider_id" in columns:
-            con.execute("ALTER TABLE servers RENAME TO servers_legacy_provider")
-            con.executescript("""
-            CREATE TABLE servers(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                tier TEXT NOT NULL,
+        count = con.execute(
+            "SELECT COUNT(*) AS n FROM servers WHERE user_id=? AND status='active'",
+            (interaction.user.id,),
+        ).fetchone()["n"]
+    if not count:
+        await interaction.response.send_message("You have no active registered VPS.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "Your browser terminal is ready. Sign in with the Discord account that owns the VPS.",
+        ephemeral=True, view=terminal_view(),
+    )
+
+
+@bot.tree.command(name="admin_addvps", description="Register a provisioned VPS to a Discord user")
+@admin_only()
+@app_commands.describe(user="VPS owner", name="VPS display name", ip="VPS IP address", tier="Plan name")
+async def admin_addvps(
+    interaction: discord.Interaction, user: discord.User, name: str, ip: str, tier: str = "Free"
+):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        host = valid_host(ip)
+        if len(name.strip()) not in range(1, 49) or len(tier.strip()) not in range(1, 33):
+            raise ValueError("Name must be 1–48 characters and tier 1–32 characters.")
+        with get_db() as con:
+            con.execute("INSERT OR IGNORE INTO users(id,credits) VALUES(?,0)", (user.id,))
+            cur = con.execute(
+                "INSERT INTO servers(user_id,name,tier,ip) VALUES(?,?,?,?)",
+                (user.id, name.strip(), tier.strip(), host),
+            )
+            server_id = cur.lastrowid
+            # Mark the oldest pending request fulfilled, if one exists.
+            req = con.execute(
+                "SELECT id FROM deployment_requests WHERE user_id=? AND status='pending' ORDER BY id LIMIT 1",
+                (user.id,),
+            ).fetchone()
+            if req:
+                con.execute("UPDATE deployment_requests SET status='fulfilled' WHERE id=?", (req["id"],))
+            con.execute("INSERT INTO audit(actor,action,details) VALUES(?,?,?)",
+                        (interaction.user.id, "add_vps", f"server={server_id}; owner={user.id}; host={host}"))
+        await interaction.followup.send(f"Registered VPS **#{server_id}** for {user.mention}.", ephemeral=True)
+        try:
+            await user.send(
+                f"Your VPS **{name}** has been registered. Open your browser terminal here:",
+                view=terminal_view(),
+            )
+        except discord.Forbidden:
+            pass
+    except ValueError as exc:
+        await interaction.followup.send(str(exc), ephemeral=True)
+    except Exception:
+        log.exception("admin_addvps failed")
+        await interaction.followup.send("Could not register the VPS. Check bot logs.", ephemeral=True)
+
+
+@bot.tree.command(name="admin_removevps", description="Deactivate a registered VPS")
+@admin_only()
+@app_commands.describe(server_id="Local VPS ID", reason="Optional reason")
+async def admin_removevps(interaction: discord.Interaction, server_id: int, reason: str = "Admin action"):
+    with get_db() as con:
+        row = con.execute("SELECT id,user_id,name FROM servers WHERE id=?", (server_id,)).fetchone()
+        if row:
+            con.execute("UPDATE servers SET status='inactive' WHERE id=?", (server_id,))
+            con.execute("INSERT INTO audit(actor,action,details) VALUES(?,?,?)",
+                        (interaction.user.id, "remove_vps", f"server={server_id}; reason={reason[:300]}"))
+    if not row:
+        await interaction.response.send_message("VPS ID not found.", ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            f"Deactivated VPS **#{server_id} — {row['name']}**.", ephemeral=True
+        )
+
+
+@bot.tree.command(name="admin_addcredits", description="Add credits to a user's account")
+@admin_only()
+@app_commands.describe(user="Account owner", amount="Positive number of credits")
+async def admin_addcredits(interaction: discord.Interaction, user: discord.User, amount: app_commands.Range[int, 1, 1000000]):
+    with get_db() as con:
+        con.execute("INSERT OR IGNORE INTO users(id,credits) VALUES(?,0)", (user.id,))
+        con.execute("UPDATE users SET credits=credits+? WHERE id=?", (amount, user.id))
+        balance_now = con.execute("SELECT credits FROM users WHERE id=?", (user.id,)).fetchone()["credits"]
+        con.execute("INSERT INTO audit(actor,action,details) VALUES(?,?,?)",
+                    (interaction.user.id, "add_credits", f"user={user.id}; amount={amount}"))
+    await interaction.response.send_message(
+        f"Added **{amount} credits** to {user.mention}. New balance: **{balance_now}**.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="admin_status", description="Show AG Deploy service and inventory status")
+@admin_only()
+async def admin_status(interaction: discord.Interaction):
+    with get_db() as con:
+        users = con.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+        active = con.execute("SELECT COUNT(*) AS n FROM servers WHERE status='active'").fetchone()["n"]
+        pending = con.execute("SELECT COUNT(*) AS n FROM deployment_requests WHERE status='pending'").fetchone()["n"]
+    embed = discord.Embed(title="AG Deploy Status", color=discord.Color.blurple())
+    embed.add_field(name="Users", value=str(users), inline=True)
+    embed.add_field(name="Active VPS", value=str(active), inline=True)
+    embed.add_field(name="Pending requests", value=str(pending), inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        message = str(error) or "You are not authorized to use this command."
+    else:
+        log.exception("Application command failed", exc_info=error)
+        message = "The command failed. Please check the bot logs."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException:
+        log.warning("Could not send application command error response")
+
